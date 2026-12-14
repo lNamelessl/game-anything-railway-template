@@ -83,8 +83,8 @@ this template pins one verified commit; updates arrive as template updates / red
 
 | Item | Measured |
 |---|---|
-| Image size | ~1.8 GB compressed (Playwright base image 920 MB + the 16 games, toolchain and Claude Code binary) |
-| Cold build time | ~4–6 min on a shared builder (one-time; later builds are layer-cached) |
+| Image size | ~1.5 GB compressed (Playwright base image 920 MB + the 16 games ~300 MB + toolchain and Claude Code binary) |
+| Cold build time | ~2–4 min on a shared builder (measured 2m23s; later builds are layer-cached in seconds) |
 | First-boot workspace install | ~1–3 min in the background (upstream `game-anything init`: package, skills, Python + FFmpeg via uv) |
 | Idle memory | ~120 MB RSS (Node; Chromium is launched on demand for checks) — a 1 GB plan is comfortable |
 | Per-game build cost | Small games ≈ USD 0.05–0.30 at DeepSeek list prices (estimate; agent turns vary; you can cap spend in your coding-agent settings) |
