@@ -42,10 +42,10 @@ and interrupted builds can be resumed.
 
 | Item | Measured |
 |---|---|
-| Image size | ~1.5 GB (Playwright base image + baked games) — large image, fast deploys after caching |
-| Cold build time | ~8–14 min on a shared builder (one-time; later builds are layer-cached) |
-| Idle memory | ~0.5 GB RSS (Node + headless Chromium pool) — a 1 GB+ plan is comfortable |
-| Per-game build cost | Small games are typically USD 0.05–0.30 at DeepSeek list prices, bounded by the turn cap |
+| Image size | ~1.3 GB compressed layers (Playwright base image 920 MB measured from MCR + the baked games and toolchain) — large image, fast deploys after layer caching |
+| Cold build time | ~2–4 min on a shared builder (measured 1m47s with the base layer warm; a fresh builder adds the base pull; builder queue time is separate) |
+| Idle memory | ~120 MB RSS (Node + in-image Chromium launched on demand for checks) — a 1 GB plan is comfortable |
+| Per-game build cost | Small games are typically USD 0.05–0.30 at DeepSeek list prices (estimate; bounded by the turn cap — the repo records the one live measured build) |
 | Upstream status | Beta and fast-moving (near-daily upstream commits at publication). This template pins one verified commit; updates arrive as normal template updates / redeploys |
 | Media generation | Optional upstream image/video/3D providers are NOT wired into this template (they need their own provider keys) — games build with code-generated art |
 | Serving model | All games share your one Railway domain (`/play/…` paths). Games keep working fully offline in the browser once loaded |
