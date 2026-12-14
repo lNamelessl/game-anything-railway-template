@@ -1,12 +1,15 @@
-// server.js — Game-Anything Studio: self-hosted GameHub + AI game builder.
-// Serves the hub lobby, all launch games (baked in the image) and generated games
-// (from the volume) from ONE public origin, using upstream Game-Anything catalog
-// functions. Also hosts the builder API that drives ga + dsh on the user's key.
+// server.js — Game-Anything Studio: the upstream GameHub on Railway.
+//
+// Serves the upstream Game-Anything hub (from the pinned checkout in /opt/ga) and the
+// 16 baked launch games on ONE public Railway domain, plus any game found in the
+// upstream workspace on the volume (/data/workspace/<game>/ga.json). No product UI:
+// the hub and the games are upstream files; the toolchain in the image (ga, claude,
+// dsh) is used over `railway ssh` exactly as upstream documents it locally.
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
-import { readFile, realpath } from 'node:fs/promises';
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,8 +18,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const GA_ROOT = process.env.GA_ROOT || '/opt/ga';
 export const DATA_DIR = process.env.DATA_DIR || '/data';
-export const GAMES_DIR = path.join(DATA_DIR, 'games');
-export const STATE_DIR = path.join(DATA_DIR, 'state');
+export const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 export const PORT = Number(process.env.PORT || 8080);
 
 const requireGa = createRequire(path.join(GA_ROOT, 'package.json'));
@@ -43,16 +45,26 @@ const MIME = new Map(Object.entries({
 const HUB_STATIC = new Set(['hub.css', 'hub.mjs', 'strings.mjs', 'README.md', 'media.json', 'play.html']);
 const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
-// ---- builder plumbing ----
-const { loadBuilds, saveBuilds, buildId, registerPreview, runBuild, GAMES_DIR: B_GAMES_DIR, LIMITS } =
-  await import(pathToFileURL(path.join(__dirname, 'builder.js')).href);
-
-const keyConfigured = () => Boolean(process.env.DEEPSEEK_API_KEY?.trim());
+// ---- boot-time facts (subprocesses are never run from a request path) ----
+function toolVersion(bin, args) {
+  try { return execFileSync(bin, args, { timeout: 30_000, encoding: 'utf8' }).trim().split('\n')[0]; }
+  catch (error) { return `unavailable (${String(error?.message ?? error).slice(0, 80)})`; }
+}
+function packageVersion(dir) {
+  try { return json(path.join(dir, 'package.json')).version; } catch { return 'unknown'; }
+}
+const VERSIONS = {
+  node: process.version,
+  ga: packageVersion(GA_ROOT),
+  dsh: toolVersion('dsh', ['--version']),
+  claude: toolVersion('claude', ['--version']),
+};
+const workspaceReady = () => existsSync(path.join(WORKSPACE_DIR, '.ga-ready'));
 
 // ---- catalog state ----
 let catalog = { cards: [], byId: new Map(), meta: null, history: null };
-let catalogLoadedAt = 0;
-let previewMtime = 0;
+let catalogSig = '';
+let lastSigCheck = 0;
 
 function publicOrigin(req) {
   const host = req.headers.host || 'localhost';
@@ -66,12 +78,51 @@ async function packageJson(directory, relative) {
   finally { await handle.close(); }
 }
 
+// Games created in the upstream workspace on the volume (/data/workspace/<dir>/ga.json)
+// join the hub catalogue as local listings — the same shape upstream serves with
+// `ga hub` for local previews. Discovery is read-only and additive: a broken or
+// half-built directory is skipped with a log line.
+function workspaceSignature() {
+  const parts = [];
+  let entries = [];
+  try { entries = readdirSync(WORKSPACE_DIR, { withFileTypes: true }); } catch { return ''; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+    const manifest = path.join(WORKSPACE_DIR, entry.name, 'ga.json');
+    try { parts.push(`${entry.name}:${statSync(manifest).mtimeMs}:${statSync(path.join(WORKSPACE_DIR, entry.name)).mtimeMs}`); } catch { /* not a game */ }
+  }
+  parts.sort();
+  return parts.join('|');
+}
+
+function workspaceEntries(launchIds) {
+  const entries = [];
+  let names = [];
+  try { names = readdirSync(WORKSPACE_DIR, { withFileTypes: true }); } catch { return entries; }
+  for (const dirent of names) {
+    if (!dirent.isDirectory() || dirent.name.startsWith('.') || dirent.name === 'node_modules') continue;
+    const dir = path.join(WORKSPACE_DIR, dirent.name);
+    let manifest;
+    try { manifest = json(path.join(dir, 'ga.json')); } catch { continue; }
+    if (!manifest || typeof manifest.id !== 'string' || !ID.test(manifest.id)) continue;
+    if (launchIds.has(manifest.id) || entries.some((entry) => entry.id === manifest.id)) continue;
+    const entry = { preview: true, id: manifest.id, path: `workspace/${dirent.name}` };
+    for (const key of ['title', 'version', 'entry', 'cover']) {
+      if (manifest[key] !== undefined) entry[key] = manifest[key];
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
 async function buildCatalog(log = console.log) {
   const config = readCatalogConfig(GA_ROOT);
   const { meta } = catalogSettings(process.env, config);
   const history = catalogHistory(GA_ROOT, []);
-  const previews = registryAdmission(DATA_DIR, { name: 'registry.preview.json', preview: true });
-  for (const problem of previews.problems) log(`[catalog] skipping preview listing: ${problem}`);
+  const launchIds = new Set(config.firstParty);
+  const entries = workspaceEntries(launchIds);
+  const previews = registryAdmission(DATA_DIR, { name: 'registry.preview.json', preview: true, registry: { version: 1, games: entries } });
+  for (const problem of previews.problems) log(`[catalog] skipping workspace game: ${problem}`);
   const excluded = new Set(previews.entries.map((entry) => entry?.id));
   const firstParty = await discoverLaunch(GA_ROOT, {
     publicRelease: true, repo: meta.repo, history, config, excluded,
@@ -79,7 +130,7 @@ async function buildCatalog(log = console.log) {
   });
   const cards = [];
   const byId = new Map();
-  // Generated games (previews) first, then launch games.
+  // Workspace games (volume) first, then the baked launch games.
   for (const { entry: game, directory, manifest } of previews.accepted) {
     const publicFiles = new Set(['ga.json']);
     if (typeof game.cover === 'string' && /^game\/assets\/.+\.(webp|png|jpe?g|avif)$/.test(game.cover)) publicFiles.add(game.cover);
@@ -95,8 +146,6 @@ async function buildCatalog(log = console.log) {
     const card = catalogCard(manifest, table, languages, {
       entry: game, registration: null, repo: meta.repo, updated: null, cover: coverUrl, playable: true,
     });
-    // launch() needs an absolute origin; the real per-request entry URL is written into
-    // /hub/play/<id>/launch.json at serve time.
     const config = launch(game, table, 'http://localhost', languages, meta.stats);
     byId.set(game.id, { game, directory, manifest, languages, table, publicFiles, card, config,
       buildDigest: playableIdentity(directory, manifest).digest });
@@ -112,18 +161,19 @@ async function buildCatalog(log = console.log) {
     cards.push(card);
   }
   catalog = { cards, byId, meta, history };
-  catalogLoadedAt = Date.now();
-  log(`[catalog] ${cards.length} playable games (${firstParty.length} launch, ${previews.accepted.length} generated)`);
+  log(`[catalog] ${cards.length} playable games (${firstParty.length} launch, ${previews.accepted.length} from the workspace)`);
   return catalog;
 }
 
 async function refreshCatalogIfChanged(log = console.log) {
   try {
-    const file = path.join(DATA_DIR, 'registry.preview.json');
-    const mtime = statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-    if (!catalogLoadedAt || mtime !== previewMtime) {
-      previewMtime = mtime;
+    const now = Date.now();
+    if (catalogSig && now - lastSigCheck < 3000) return;
+    lastSigCheck = now;
+    const sig = workspaceSignature();
+    if (!catalogSig || sig !== catalogSig) {
       await buildCatalog(log);
+      catalogSig = sig;
     }
   } catch (error) {
     log(`[catalog] refresh error: ${error.message}`);
@@ -151,8 +201,9 @@ function respondJson(res, status, data) {
 
 async function serveFile(req, res, directory, parts, headers = {}) {
   if (!safeParts(parts)) return respond(res, 400, 'bad path');
-  const { handle, file, size } = await openPackageFile(directory, parts).catch(() => null);
-  if (!handle) return respond(res, 404, 'not found');
+  const opened = await openPackageFile(directory, parts).catch(() => null);
+  if (!opened) return respond(res, 404, 'not found');
+  const { handle, file, size } = opened;
   try {
     const mime = MIME.get(path.extname(file).toLowerCase()) || 'application/octet-stream';
     const range = /^(audio|video)\//.test(mime) && req.headers.range;
@@ -178,18 +229,17 @@ async function serveFile(req, res, directory, parts, headers = {}) {
 
 async function serveGameFile(req, res, origin, row, parts) {
   // parts are relative to the game dir, e.g. ["game","index.html"].
-  // The publicFiles set gates only catalogue assets (covers/docs); everything under
-  // game/ is the playable package and is served (mirrors upstream's game origins).
+  // Everything under the game directory is the playable package and is served
+  // (the publicFiles set only gates catalogue assets like covers and docs).
   const { directory, game, manifest, buildDigest } = row;
   const rel = parts.join('/');
   const entryRel = manifest?.entry ?? game?.entry;
   if (rel === entryRel) {
-    // Inject the launch-readiness script + CSP, origin-aware per request.
-    const { handle } = await openPackageFile(directory, parts).catch(() => ({}));
-    if (!handle) return respond(res, 404, 'not found');
+    const opened = await openPackageFile(directory, parts).catch(() => null);
+    if (!opened) return respond(res, 404, 'not found');
     let html;
-    try { html = await handle.readFile('utf8'); }
-    finally { await handle.close(); }
+    try { html = await opened.handle.readFile('utf8'); }
+    finally { await opened.handle.close(); }
     const headers = launchGameHeaders(origin, html);
     const bound = bindLaunchReadiness(html, headers, { id: game.id, buildDigest, hubOrigin: origin });
     respond(res, 200, bound.html, {
@@ -200,78 +250,8 @@ async function serveGameFile(req, res, origin, row, parts) {
   await serveFile(req, res, directory, parts, { ...safeHeaders, 'Cache-Control': 'public, max-age=3600' });
 }
 
-// ---- static landing + patched assets ----
-const landing = readFileSync(path.join(__dirname, 'static', 'index.html'), 'utf8');
+// ---- patched play page (same-origin games on one public domain) ----
 const patchedPlayMjs = readFileSync(path.join(__dirname, 'patched', 'play.mjs'), 'utf8');
-// dsh --version is a subprocess and must never block a health probe: computed once at boot.
-const DSH_VERSION = runDshVersion();
-
-// ---- builder API ----
-
-let activeBuild = null; // {id} while a loop is running
-let cancelFlag = false;
-
-async function startBuild(topic, res, log) {
-  if (!keyConfigured() && process.env.GA_BUILD_MOCK !== '1') {
-    return respondJson(res, 503, {
-      error: 'missing_api_key',
-      message: 'Building needs your DeepSeek API key.',
-      next_action: 'Create a key at platform.deepseek.com (API Keys), then add it as the DEEPSEEK_API_KEY variable on this Railway service (Variables tab). The service redeploys automatically and the builder unlocks.',
-      link: 'https://platform.deepseek.com/api_keys',
-    });
-  }
-  if (activeBuild) {
-    return respondJson(res, 409, {
-      error: 'build_busy',
-      message: `One game is already being built (${activeBuild.id}). Wait for it to finish or cancel it first.`,
-    });
-  }
-  const id = buildId(topic);
-  const builds = loadBuilds();
-  builds.unshift({
-    id, topic, status: 'building', startedAt: new Date().toISOString(), turns: 0,
-    mode: process.env.GA_BUILD_MOCK === '1' ? 'mock' : 'live',
-  });
-  saveBuilds(builds);
-  activeBuild = { id };
-  respondJson(res, 202, { id, topic, status: 'building' });
-  const runner = async (args) => {
-    if (process.env.GA_BUILD_MOCK === '1') {
-      const { mockDshRunner } = await import(pathToFileURL(path.join(__dirname, 'builder.js')).href);
-      return mockDshRunner(args);
-    }
-    const { realDshRunner } = await import(pathToFileURL(path.join(__dirname, 'builder.js')).href);
-    return realDshRunner(args);
-  };
-  log(`[builder] build ${id} started: "${topic}" (${process.env.GA_BUILD_MOCK === '1' ? 'MOCK' : 'live dsh'})`);
-  const final = await runBuild({ id, topic }, {
-    port: PORT, runner,
-    signal: { get cancelled() { return cancelFlag; } },
-    log: (line) => console.log(line),
-  });
-  if (final.status === 'done') {
-    try {
-      registerPreview(path.join(B_GAMES_DIR, id), { log: console.log });
-      await refreshCatalogIfChanged(console.log);
-    } catch (error) {
-      console.log(`[builder] preview registration failed: ${error.message}`);
-    }
-  }
-  cancelFlag = false;
-  activeBuild = null;
-  console.log(`[builder] build ${id} finished: ${final.status}`);
-}
-
-async function cancelBuild(id, res) {
-  const builds = loadBuilds();
-  const row = builds.find((b) => b.id === id);
-  if (!row) return respondJson(res, 404, { error: 'not_found', message: `No build ${id}.` });
-  if (row.status !== 'building') return respondJson(res, 409, { error: 'not_building', message: `Build ${id} is ${row.status}.` });
-  row.status = 'cancelling';
-  saveBuilds(builds);
-  cancelFlag = true;
-  respondJson(res, 202, { id, status: 'cancelling' });
-}
 
 // ---- HTTP server ----
 
@@ -281,76 +261,39 @@ const server = http.createServer(async (req, res) => {
   const origin = publicOrigin(req);
   try {
     await refreshCatalogIfChanged(console.log);
-    // health
     if (route === '/healthz') {
       return respondJson(res, 200, {
         ok: true, service: 'game-anything-studio', games: catalog.cards.length,
-        keyConfigured: keyConfigured(), mode: process.env.GA_BUILD_MOCK === '1' ? 'mock' : 'normal',
-        uid: process.getuid?.(), gid: process.getgid?.(), rss: process.memoryUsage().rss,
-        node: process.version, dsh: DSH_VERSION,
+        workspaceReady: workspaceReady(), versions: VERSIONS,
+        uid: process.getuid?.(), rss: process.memoryUsage().rss,
       });
     }
     if (route === '/games-healthz') {
       const results = [];
       for (const { game, directory, manifest } of catalog.byId.values()) {
         const entry = manifest?.entry ?? game?.entry;
-        results.push({ id: game.id, entry, onDisk: existsSync(path.join(directory, entry)) });
+        results.push({ id: game.id, entry, onDisk: existsSync(path.join(directory, entry)), source: game.preview === true ? 'workspace' : 'launch' });
       }
-      const deep = url.searchParams.get('deep') === '1';
-      if (deep) {
+      if (url.searchParams.get('deep') === '1') {
         const checks = await deepGameChecks(origin);
-        for (const { id, ok, error } of checks) {
+        for (const { id, ok, status, bodyText, errors, error } of checks) {
           const row = results.find((r) => r.id === id);
-          if (row) row.loaded = ok; if (error) row.error = String(error).slice(0, 200);
+          if (row) { row.loaded = ok; if (status) row.status = status; if (bodyText !== undefined) row.bodyText = bodyText; if (errors?.length) row.errors = errors; if (error) row.error = String(error).slice(0, 200); }
         }
       }
       const ok = results.every((r) => r.onDisk && (r.loaded === undefined || r.loaded));
       return respondJson(res, ok ? 200 : 500, { ok, games: results });
-    }
-    // studio API
-    if (route === '/api/state') {
-      const builds = loadBuilds();
-      return respondJson(res, 200, {
-        keyConfigured: keyConfigured(),
-        mode: process.env.GA_BUILD_MOCK === '1' ? 'mock' : (keyConfigured() ? 'live' : 'guided'),
-        builds: builds.slice(0, 20),
-        games: [...catalog.byId.entries()].map(([id, { card, game }]) => ({
-          id, title: card.titles?.en ?? id, generated: game.preview === true,
-          play: `/hub/play/${id}/`, direct: `/play/${id}/game/index.html`,
-        })),
-        hub: '/hub/', limits: LIMITS,
-      });
-    }
-    if (route === '/api/builds' && req.method === 'POST') {
-      const body = await readBody(req, 16_384);
-      let parsed;
-      try { parsed = JSON.parse(body); } catch { return respondJson(res, 400, { error: 'bad_json', message: 'Send {"topic":"…"}.' }); }
-      const topic = String(parsed?.topic ?? '').trim().slice(0, 200);
-      if (!topic) return respondJson(res, 400, { error: 'empty_topic', message: 'Describe what you want to learn, e.g. "How do vaccines work?".' });
-      return startBuild(topic, res, console.log);
-    }
-    if (route === '/api/builds' && req.method === 'GET') {
-      return respondJson(res, 200, { builds: loadBuilds().slice(0, 20), busy: Boolean(activeBuild) });
-    }
-    if (route.startsWith('/api/builds/') && req.method === 'POST' && route.endsWith('/cancel')) {
-      return cancelBuild(route.split('/')[3], res);
-    }
-    // landing
-    if (route === '/' || route === '/index.html' || route === '/studio' || route === '/studio/') {
-      const launchCount = [...catalog.byId.values()].filter((row) => row.game?.preview !== true).length;
-      const page = landing.replaceAll('{{LAUNCH_COUNT}}', String(launchCount));
-      return respond(res, 200, page, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     }
     if (route === '/notices' || route === '/notices.md') {
       const file = path.join(GA_ROOT, 'THIRD_PARTY_NOTICES.md');
       if (!existsSync(file)) return respond(res, 404, 'not found');
       return respond(res, 200, readFileSync(file), { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
     }
-    if (route.startsWith('/static/')) {
-      const parts = route.slice(1).split('/');
-      return serveFile(req, res, path.join(__dirname, 'static'), parts.slice(1), { 'Cache-Control': 'public, max-age=3600' });
+    // Root: the hub lobby (upstream serveHub redirects / -> /hub/ too).
+    if (route === '/' || route === '/index.html') {
+      return respond(res, 302, '', { Location: '/hub/', 'Cache-Control': 'no-store' });
     }
-    // hub lobby + static
+    // Hub lobby + static
     if (route === '/hub/' || route === '/hub/index.html') {
       const file = path.join(GA_ROOT, 'gamehub', 'index.html');
       const lobby = lobbyCatalogFallback(await readFile(file, 'utf8'), `${origin}/hub/catalog.json`);
@@ -402,7 +345,7 @@ const server = http.createServer(async (req, res) => {
     if (route.startsWith('/hub/') && HUB_STATIC.has(route.slice('/hub/'.length))) {
       return serveFile(req, res, path.join(GA_ROOT, 'gamehub'), route.slice(1).split('/').slice(1), { 'Cache-Control': 'public, max-age=3600' });
     }
-    // games
+    // Games
     const gameRoute = /^\/play\/([a-z0-9-]+)\/(.+)$/.exec(route);
     if (gameRoute && catalog.byId.has(gameRoute[1])) {
       const row = catalog.byId.get(gameRoute[1]);
@@ -415,19 +358,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-function readBody(req, cap) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (chunk) => {
-      data += chunk;
-      if (data.length > cap) req.destroy();
-    });
-    req.on('end', () => resolve(data.slice(0, cap)));
-    req.on('error', () => resolve(data.slice(0, cap)));
-  });
-}
-
-// ---- deep health: headless page-load of every game ----
+// ---- deep health: headless page-load of every game (diagnostic, in-image Chromium) ----
 let deepInFlight = null;
 async function deepGameChecks(origin) {
   if (deepInFlight) return deepInFlight;
@@ -445,8 +376,8 @@ async function deepGameChecks(origin) {
           const entry = manifest?.entry ?? game.entry;
           const res = await page.goto(`${origin}/play/${game.id}/${entry}`, { waitUntil: 'load', timeout: 30_000 });
           await page.waitForTimeout(800);
-          const body = await page.evaluate(() => document.body?.innerText?.length ?? 0).catch(() => 0);
-          results.push({ id: game.id, ok: res && res.status() === 200, status: res?.status() ?? 0, bodyText: body, errors: errors.slice(0, 3) });
+          const bodyText = await page.evaluate(() => document.body?.innerText?.length ?? 0).catch(() => 0);
+          results.push({ id: game.id, ok: res && res.status() === 200, status: res?.status() ?? 0, bodyText, errors: errors.slice(0, 3) });
         } catch (error) {
           results.push({ id: game.id, ok: false, error: String(error.message).slice(0, 150) });
         } finally {
@@ -467,47 +398,23 @@ async function deepGameChecks(origin) {
 
 async function boot() {
   console.log('GAME-ANYTHING STUDIO BOOT');
-  console.log(`node ${process.version} | GA_ROOT ${GA_ROOT} | DATA ${DATA_DIR} | port ${PORT}`);
-  console.log(`dsh version: ${runDshVersion()}`);
+  console.log(`node ${VERSIONS.node} | ga ${VERSIONS.ga} | dsh ${VERSIONS.dsh} | claude ${VERSIONS.claude}`);
+  console.log(`GA_ROOT ${GA_ROOT} | DATA ${DATA_DIR} | WORKSPACE ${WORKSPACE_DIR} | port ${PORT}`);
   await refreshCatalogIfChanged(console.log);
-  if (!keyConfigured() && process.env.GA_BUILD_MOCK !== '1') {
-    console.log('='.repeat(72));
-    console.log('DEEPSEEK_API_KEY IS NOT SET — the games are ready to play, and the builder');
-    console.log('is in guided mode. To build games:');
-    console.log('  1. Create an API key at https://platform.deepseek.com/api_keys');
-    console.log('  2. Railway dashboard -> this service -> Variables -> add DEEPSEEK_API_KEY');
-    console.log('  3. The service redeploys automatically and the builder unlocks.');
-    console.log('Costs are billed to YOUR DeepSeek account.');
-    console.log('='.repeat(72));
-  } else if (process.env.GA_BUILD_MOCK === '1') {
-    console.log('GA_BUILD_MOCK=1 — builder runs with the mock game factory (no API calls).');
-  } else {
-    console.log('DeepSeek key detected — builder mode is live (billed to your DeepSeek account).');
-  }
-  // Recover builds that were interrupted by a restart: mark them resumable.
-  const builds = loadBuilds();
-  let changed = false;
-  for (const row of builds) {
-    if (row.status === 'building') {
-      row.status = 'failed';
-      row.error = 'interrupted by a service restart';
-      row.resumable = true;
-      row.finishedAt = new Date().toISOString();
-      changed = true;
-    }
-  }
-  if (changed) saveBuilds(builds);
+  const provider = ['DEEPSEEK_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL']
+    .filter((name) => Boolean(process.env[name]?.trim()));
+  console.log(`provider env present: ${provider.length ? provider.join(', ') : 'none (export provider vars in the ssh shell or set them as Railway variables)'}`);
+  console.log(`workspace ready: ${workspaceReady() ? 'yes' : 'installing in the background (log: /data/state/workspace-setup.log)'}`);
+  console.log('='.repeat(72));
+  console.log('Game-Anything Studio — upstream Game-Anything hub + toolchain');
+  console.log('  Hub (16 launch games): /hub/');
+  console.log('  SSH workspace:         railway ssh -s web  →  cd /data/workspace');
+  console.log('  Harness:               claude (Claude Code), dsh (DeepSeek Harness), ga CLI');
+  console.log('  Build a game:          see the README quickstart (ga start / claude)');
+  console.log('='.repeat(72));
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Game-Anything Studio listening on 0.0.0.0:${PORT} — hub at /hub/, studio at /, health at /healthz`);
+    console.log(`Game-Anything Studio listening on 0.0.0.0:${PORT} — hub at /hub/, health at /healthz`);
   });
-}
-
-function runDshVersion() {
-  try {
-    return execFileSync('dsh', ['--version'], { timeout: 30_000, encoding: 'utf8' }).trim();
-  } catch (error) {
-    return `unavailable (${String(error?.message ?? error).slice(0, 80)})`;
-  }
 }
 
 await boot();
