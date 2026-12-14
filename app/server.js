@@ -192,7 +192,9 @@ async function serveGameFile(req, res, origin, row, parts) {
     finally { await handle.close(); }
     const headers = launchGameHeaders(origin, html);
     const bound = bindLaunchReadiness(html, headers, { id: game.id, buildDigest, hubOrigin: origin });
-    respond(res, 200, bound.html, { ...bound.headers, 'Cache-Control': 'no-store' });
+    respond(res, 200, bound.html, {
+      ...bound.headers, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    });
     return;
   }
   await serveFile(req, res, directory, parts, { ...safeHeaders, 'Cache-Control': 'public, max-age=3600' });
@@ -350,7 +352,9 @@ const server = http.createServer(async (req, res) => {
     if (route === '/hub/' || route === '/hub/index.html') {
       const file = path.join(GA_ROOT, 'gamehub', 'index.html');
       const lobby = lobbyCatalogFallback(await readFile(file, 'utf8'), `${origin}/hub/catalog.json`);
-      return respond(res, 200, lobby, { ...hubHeaders(null, null, catalog.meta?.stats), 'Cache-Control': 'no-store' });
+      return respond(res, 200, lobby, {
+        ...hubHeaders(null, null, catalog.meta?.stats), 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      });
     }
     if (route === '/hub/catalog.json' || route === '/hub/catalog-fallback.json') {
       return respondJson(res, 200, catalogData(catalog.cards, catalog.meta, catalog.history));
