@@ -16,7 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN node --version && npm --version && \
     apt-get update && \
-    apt-get install -y --no-install-recommends curl su-exec tzdata ca-certificates && \
+    apt-get install -y --no-install-recommends curl gosu tzdata ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10001 app && useradd -u 10001 -g app -m -d /home/app app
 

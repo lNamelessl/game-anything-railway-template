@@ -10,4 +10,4 @@ mkdir -p /data/games /data/state /data/dsh-home
 chown -R app:app /data 2>/dev/null || true
 
 log "starting as app user (uid $(id -u app))"
-exec su-exec app "$@"
+exec gosu app "$@"
