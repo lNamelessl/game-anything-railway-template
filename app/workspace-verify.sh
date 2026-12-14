@@ -6,6 +6,8 @@
 set -uo pipefail
 
 WS="${1:-/data/workspace}"
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
+export GA_ROOT="${GA_ROOT:-/opt/ga}"
 cd "$WS" || { echo "workspace missing: $WS"; exit 1; }
 
 echo "== versions =="

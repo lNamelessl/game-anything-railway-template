@@ -70,29 +70,36 @@ function ensureSourceLine(file) {
 }
 
 const keys = Object.keys(claudeEnv).sort();
-if (!keys.length && !deepseekKey) {
-  console.log('provider-config: no provider variables set — Claude Code / dsh configuration left untouched');
-} else {
+const baseExports = {
+  // Always exported: ssh shells (su - app / root) must find the image's browsers and paths.
+  PLAYWRIGHT_BROWSERS_PATH: env.PLAYWRIGHT_BROWSERS_PATH || '/ms-playwright',
+  GA_ROOT: env.GA_ROOT || '/opt/ga',
+  DSH_HOME: DSH_HOME,
+  XDG_STATE_HOME: env.XDG_STATE_HOME || path.join(HOME, '.local', 'state'),
+};
+if (keys.length) {
   // 1) Claude Code settings (merge into env block, keep every other setting).
-  if (keys.length) {
-    let settings = {};
-    if (existsSync(SETTINGS_FILE)) {
-      try { settings = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')); } catch { settings = {}; }
-    }
-    settings.env = { ...(settings.env && typeof settings.env === 'object' ? settings.env : {}), ...claudeEnv };
-    writeAtomic(SETTINGS_FILE, JSON.stringify(settings, null, 2) + '\n', 0o600);
+  let settings = {};
+  if (existsSync(SETTINGS_FILE)) {
+    try { settings = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')); } catch { settings = {}; }
   }
-  // 2) ssh shell exports.
-  const exportsMap = { ...claudeEnv };
-  if (deepseekKey) exportsMap.DEEPSEEK_API_KEY = deepseekKey;
-  const lines = Object.keys(exportsMap).sort().map((key) => `export ${key}=${shellQuote(exportsMap[key])}`);
-  writeAtomic(ENV_FILE, lines.join('\n') + '\n', 0o600);
-  ensureSourceLine(path.join(HOME, '.profile'));
-  ensureSourceLine(path.join(HOME, '.bashrc'));
-  // 3) DeepSeek Harness $DSH_HOME/.env lookup.
-  if (deepseekKey) {
-    writeAtomic(path.join(DSH_HOME, '.env'), `DEEPSEEK_API_KEY=${deepseekKey}\n`, 0o600);
-  }
+  settings.env = { ...(settings.env && typeof settings.env === 'object' ? settings.env : {}), ...claudeEnv };
+  writeAtomic(SETTINGS_FILE, JSON.stringify(settings, null, 2) + '\n', 0o600);
+}
+// 2) ssh shell exports (base paths + whatever provider variables are set).
+const exportsMap = { ...baseExports, ...claudeEnv };
+if (deepseekKey) exportsMap.DEEPSEEK_API_KEY = deepseekKey;
+const lines = Object.keys(exportsMap).sort().map((key) => `export ${key}=${shellQuote(exportsMap[key])}`);
+writeAtomic(ENV_FILE, lines.join('\n') + '\n', 0o600);
+ensureSourceLine(path.join(HOME, '.profile'));
+ensureSourceLine(path.join(HOME, '.bashrc'));
+// 3) DeepSeek Harness $DSH_HOME/.env lookup.
+if (deepseekKey) {
+  writeAtomic(path.join(DSH_HOME, '.env'), `DEEPSEEK_API_KEY=${deepseekKey}\n`, 0o600);
+}
+if (!keys.length && !deepseekKey) {
+  console.log('provider-config: no provider variables set — Claude Code settings left untouched; base shell env written to .ga-env');
+} else {
   console.log(`provider-config: wrote Claude Code settings env keys: ${keys.join(', ') || '(none)'}`);
   console.log(`provider-config: deepseek=${deepseekKey ? 'key present' : 'no key'} base=${claudeEnv.ANTHROPIC_BASE_URL ? 'set' : 'unset'} → ${isDeepSeek ? 'DeepSeek Anthropic-compatible endpoint' : (claudeEnv.ANTHROPIC_BASE_URL ? 'custom ANTHROPIC_BASE_URL' : 'default Anthropic')}`);
   console.log(`provider-config: shell exports in ${ENV_FILE}; dsh env: ${deepseekKey ? path.join(DSH_HOME, '.env') : '(none)'}`);

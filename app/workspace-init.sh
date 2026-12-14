@@ -28,7 +28,7 @@ echo "[workspace] $(date -u +%FT%TZ) installing the Game-Anything workspace into
 echo "[workspace] node $(node --version) | game-anything $(node -e "console.log(require('/opt/ga/package.json').version)" 2>/dev/null || echo '?')"
 cd "$WS" || exit 1
 
-if node /opt/ga/scripts/game-anything.mjs init "$WS"; then
+if node /opt/ga/scripts/game-anything.mjs init; then
   echo "[workspace] upstream setup finished"
   touch "$WS/.ga-ready"
   echo "[workspace] running in-container verification (workspace-verify.sh)"
