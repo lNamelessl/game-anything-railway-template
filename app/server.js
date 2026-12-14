@@ -93,9 +93,11 @@ async function buildCatalog(log = console.log) {
     }
     const coverUrl = publicFiles.has(game.cover) ? `./catalog/${game.id}/${game.cover}` : null;
     const card = catalogCard(manifest, table, languages, {
-      entry: game, repo: meta.repo, updated: null, cover: coverUrl, playable: true,
+      entry: game, registration: null, repo: meta.repo, updated: null, cover: coverUrl, playable: true,
     });
-    const config = launch(game, table, null, languages, meta.stats);
+    // launch() needs an absolute origin; the real per-request entry URL is written into
+    // /hub/play/<id>/launch.json at serve time.
+    const config = launch(game, table, 'http://localhost', languages, meta.stats);
     byId.set(game.id, { game, directory, manifest, languages, table, publicFiles, card, config,
       buildDigest: playableIdentity(directory, manifest).digest });
     cards.push(card);
@@ -104,7 +106,7 @@ async function buildCatalog(log = console.log) {
     const { game, directory, card, table, languages, publicFiles, html } = row;
     card.playable = Boolean(html.trim());
     if (!card.playable) continue;
-    const config = launch(game, table, null, languages, meta.stats);
+    const config = launch(game, table, 'http://localhost', languages, meta.stats);
     byId.set(game.id, { game, directory, manifest: json(path.join(directory, 'ga.json')), languages, table,
       publicFiles, card, config, buildDigest: playableIdentity(directory, game).digest });
     cards.push(card);
@@ -365,7 +367,7 @@ const server = http.createServer(async (req, res) => {
       return respond(res, 200, patchedPlayMjs, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
     }
     if (route.startsWith('/hub/assets/')) {
-      return serveFile(req, res, path.join(GA_ROOT, 'gamehub'), route.slice(1).split('/'), { 'Cache-Control': 'public, max-age=3600' });
+      return serveFile(req, res, path.join(GA_ROOT, 'gamehub'), route.slice(1).split('/').slice(1), { 'Cache-Control': 'public, max-age=3600' });
     }
     const play = /^\/hub\/play\/([a-z0-9-]+)\/(launch\.json)?$/.exec(route);
     if (play && catalog.byId.has(play[1])) {
@@ -389,7 +391,7 @@ const server = http.createServer(async (req, res) => {
       return serveFile(req, res, row.directory, parts.slice(3), { 'Cache-Control': 'public, max-age=3600' });
     }
     if (route.startsWith('/hub/') && HUB_STATIC.has(route.slice('/hub/'.length))) {
-      return serveFile(req, res, path.join(GA_ROOT, 'gamehub'), route.slice(1).split('/'), { 'Cache-Control': 'public, max-age=3600' });
+      return serveFile(req, res, path.join(GA_ROOT, 'gamehub'), route.slice(1).split('/').slice(1), { 'Cache-Control': 'public, max-age=3600' });
     }
     // games
     const gameRoute = /^\/play\/([a-z0-9-]+)\/(.+)$/.exec(route);

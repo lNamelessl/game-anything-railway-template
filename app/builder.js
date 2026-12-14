@@ -197,6 +197,16 @@ export async function runBuild(build, { port, runner, log = console.log, signal 
   const cancelled = () => (signal && signal.cancelled) || loadBuilds().find((b) => b.id === id)?.status === 'cancelling';
   try {
     mkdirSync(dir, { recursive: true });
+    if (process.env.GA_BUILD_MOCK === '1') {
+      // Mock mode: prove the web -> build -> catalogue -> serve wiring without any key.
+      // The ga/dsh state machine is exercised for real in live mode (with the key).
+      step('mock mode: fabricating a demo game');
+      const host = await runner({ sessionId, gameDir: dir, topic, task: topic, timeout: 60_000, log: step });
+      if (host.code !== 0) {
+        return finish(build, 'failed', { error: `mock runner failed: ${host.stderr.slice(-200)}` });
+      }
+      return finish(build, 'done', { mock: true });
+    }
     step(`ga start "${topic}" --mode native`);
     let result = await ga(['start', dir, topic, '--mode', 'native', '--lang', 'en'], { timeout: 120_000 });
     if (result.code !== 0) {
