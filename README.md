@@ -15,7 +15,7 @@ brand-new browser game that lands in your catalogue.
    add it as the `DEEPSEEK_API_KEY` variable on the service (Railway redeploys automatically), then
    type a topic on the studio page, e.g. "How do vaccines work?".
 4. Watch the build progress on the page (it polls every 8 seconds). When it finishes, the new game
-   appears in the catalogue — play it at `/hub/` or directly at `/play/<your-game>/game/index.html`.
+   appears in the catalogue — play it at `/hub/` or directly at `/play/your-game/game/index.html`.
 5. Take the games with you: generated games are plain static files on the volume at
    `/data/games/your-game/game/` — download them with `railway volume` or copy them over
    `railway ssh` and host them anywhere.

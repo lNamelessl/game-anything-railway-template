@@ -177,18 +177,19 @@ async function serveFile(req, res, directory, parts, headers = {}) {
 }
 
 async function serveGameFile(req, res, origin, row, parts) {
-  // parts are relative to the game dir, e.g. ["game","index.html"]
+  // parts are relative to the game dir, e.g. ["game","index.html"].
+  // The publicFiles set gates only catalogue assets (covers/docs); everything under
+  // game/ is the playable package and is served (mirrors upstream's game origins).
   const { directory, game, manifest, buildDigest } = row;
   const rel = parts.join('/');
-  const generated = row.game?.preview === true;
-  if (!generated && !row.publicFiles.has(rel)) {
-    // Launch packages only expose their public file set; generated games expose everything.
-    return respond(res, 404, 'not public');
-  }
   const entryRel = manifest?.entry ?? game?.entry;
   if (rel === entryRel) {
     // Inject the launch-readiness script + CSP, origin-aware per request.
-    const html = await readFile(path.join(directory, ...parts), 'utf8');
+    const { handle } = await openPackageFile(directory, parts).catch(() => ({}));
+    if (!handle) return respond(res, 404, 'not found');
+    let html;
+    try { html = await handle.readFile('utf8'); }
+    finally { await handle.close(); }
     const headers = launchGameHeaders(origin, html);
     const bound = bindLaunchReadiness(html, headers, { id: game.id, buildDigest, hubOrigin: origin });
     respond(res, 200, bound.html, { ...bound.headers, 'Cache-Control': 'no-store' });
@@ -281,6 +282,8 @@ const server = http.createServer(async (req, res) => {
       return respondJson(res, 200, {
         ok: true, service: 'game-anything-studio', games: catalog.cards.length,
         keyConfigured: keyConfigured(), mode: process.env.GA_BUILD_MOCK === '1' ? 'mock' : 'normal',
+        uid: process.getuid?.(), gid: process.getgid?.(), rss: process.memoryUsage().rss,
+        node: process.version, dsh: runDshVersion(),
       });
     }
     if (route === '/games-healthz') {

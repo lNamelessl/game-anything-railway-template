@@ -35,8 +35,11 @@ RUN set -eux; \
     echo "upstream pinned at commit ${GA_COMMIT}"
 
 # Toolchain: ga CLI dependencies + the DeepSeek harness CLI.
+# --allow-scripts is required for dsh's native deps (node-pty/koffi/protobufjs install scripts
+# are blocked by npm 11's default policy and dsh needs the built binaries at runtime).
 RUN cd "${GA_ROOT}" && npm ci --no-audit --no-fund && \
-    npm install -g @deepseek-ai/dsh@"${DSH_VERSION}" --no-audit --no-fund && \
+    npm install -g @deepseek-ai/dsh@"${DSH_VERSION}" --no-audit --no-fund \
+      --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs && \
     dsh --version && \
     dsh --profile headless --help >/dev/null 2>&1 || true && \
     node "${GA_ROOT}/harness/cli/ga.mjs" --help >/dev/null && \
