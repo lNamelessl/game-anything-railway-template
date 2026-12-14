@@ -203,6 +203,8 @@ async function serveGameFile(req, res, origin, row, parts) {
 // ---- static landing + patched assets ----
 const landing = readFileSync(path.join(__dirname, 'static', 'index.html'), 'utf8');
 const patchedPlayMjs = readFileSync(path.join(__dirname, 'patched', 'play.mjs'), 'utf8');
+// dsh --version is a subprocess and must never block a health probe: computed once at boot.
+const DSH_VERSION = runDshVersion();
 
 // ---- builder API ----
 
@@ -285,7 +287,7 @@ const server = http.createServer(async (req, res) => {
         ok: true, service: 'game-anything-studio', games: catalog.cards.length,
         keyConfigured: keyConfigured(), mode: process.env.GA_BUILD_MOCK === '1' ? 'mock' : 'normal',
         uid: process.getuid?.(), gid: process.getgid?.(), rss: process.memoryUsage().rss,
-        node: process.version, dsh: runDshVersion(),
+        node: process.version, dsh: DSH_VERSION,
       });
     }
     if (route === '/games-healthz') {
